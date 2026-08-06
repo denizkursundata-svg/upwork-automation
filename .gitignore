@@ -1,0 +1,14 @@
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Fichier de secrets (clés API)
+.env
+
+# Dossiers et profils temporaires du navigateur
+uc_profile/
+playwright_profile/
+uc_session_*
+
+# Logs d'exécution
+*.log
