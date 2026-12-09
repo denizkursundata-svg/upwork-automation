@@ -4,17 +4,19 @@ Never commit real API keys, passwords, access tokens, private keys, certificates
 
 ## Install local push protection
 
-Run once from the root of this local clone:
+Run this once from the root of any local clone on your Windows PC:
 
 ```powershell
 .scriptsinstall-security-hook.ps1
 ```
 
-The installer ensures Gitleaks is available and configures Git to run `.githooks/pre-push`. The hook scans commits being pushed and blocks the push on a finding or if Gitleaks is unavailable. Do not bypass it with `git push --no-verify`.
+The installer ensures Gitleaks is available, copies the pre-push hook into your user-level Git hooks folder, and configures Git globally. After this one-time setup, every local Git repository on this PC—including future clones and the DE Forge workspace—will scan outgoing commits before `git push`.
+
+The hook blocks the push if a possible secret is found or if Gitleaks is unavailable. Do not bypass it with `git push --no-verify`.
 
 ## GitHub protection
 
-`.github/workflows/secret-scan.yml` runs on every push and pull request. It checks the complete Git history. Investigate any failure before proceeding.
+`.github/workflows/secret-scan.yml` runs on every push and pull request. It checks both the pushed change and the complete Git history across branches. Investigate any failure before proceeding.
 
 ## If a secret is detected
 
