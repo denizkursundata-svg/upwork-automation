@@ -1,14 +1,22 @@
-# Python cache
+# Python
 __pycache__/
 *.py[cod]
+.venv/
+venv/
 
-# Fichier de secrets (clés API)
+# Secrets
 .env
 
-# Dossiers et profils temporaires du navigateur
+# Local databases and generated state
+*.db
+*.sqlite
+*.sqlite3
+
+# Browser profiles and temporary files
 uc_profile/
 playwright_profile/
 uc_session_*
+.chrome/
 
-# Logs d'exécution
+# Logs
 *.log
