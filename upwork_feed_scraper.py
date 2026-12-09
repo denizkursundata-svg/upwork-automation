@@ -1,209 +1,183 @@
-import os
-import time
-import shutil
 import logging
-import tempfile
-import subprocess
+import sqlite3
+import time
+from contextlib import closing
+from pathlib import Path
+from urllib.parse import urljoin
+
 from bs4 import BeautifulSoup
-import undetected_chromedriver as uc
+from selenium import webdriver
+from selenium.common.exceptions import WebDriverException
+
 from job_analyzer import analyze_job
 from Telegram_notifier import send_telegram_alert
+
+BASE_URL = "https://www.upwork.com"
+SEARCH_URL = f"{BASE_URL}/nx/search/jobs/?q=python%20scraping&sort=recency"
+SEEN_DB = Path(__file__).with_name("seen_jobs.sqlite3")
+CHECK_INTERVAL_SECONDS = 300
+
+KEYWORDS_WHITELIST = [
+    "scrape", "scraping", "playwright", "beautifulsoup", "selenium",
+    "pandas", "csv", "excel", "cleaning", "etl", "script", "automation", "api",
+]
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
     handlers=[
-        logging.FileHandler("scraper.log", encoding="utf-8"),
-        logging.StreamHandler()
-    ]
+        logging.FileHandler(Path(__file__).with_name("scraper.log"), encoding="utf-8"),
+        logging.StreamHandler(),
+    ],
 )
 
-SEARCH_URL = "https://www.upwork.com/nx/search/jobs/?q=python%20scraping&sort=recency"
-
-KEYWORDS_WHITELIST = [
-    "scrape", "scraping", "playwright", "beautifulsoup", "selenium",
-    "pandas", "csv", "excel", "cleaning", "etl", "script", "automation", "api"
-]
-
-seen_job_ids = set()
-
-def kill_chrome_processes():
-    """Ferme radicalement tous les processus Chrome orphelins."""
-    try:
-        subprocess.run(
-            ["taskkill", "/F", "/IM", "chrome.exe", "/T"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL
-        )
-    except Exception:
-        pass
 
 def contains_target_keywords(text: str) -> bool:
     text_lower = text.lower()
     return any(keyword in text_lower for keyword in KEYWORDS_WHITELIST)
 
-def get_chrome_executable():
-    playwright_chrome = r"C:\Users\deniz\AppData\Local\ms-playwright\chromium-1234\chrome-win64\chrome.exe"
-    if os.path.isfile(playwright_chrome):
-        return playwright_chrome
-    
-    base_dir = os.path.expandvars(r"%LOCALAPPDATA%\ms-playwright")
-    if os.path.exists(base_dir):
-        for root, _, files in os.walk(base_dir):
-            if "chrome.exe" in files:
-                return os.path.join(root, "chrome.exe")
-    return None
 
-def fetch_and_process_jobs():
+def initialize_seen_store() -> None:
+    with closing(sqlite3.connect(SEEN_DB)) as connection:
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS seen_jobs (job_id TEXT PRIMARY KEY, first_seen TEXT DEFAULT CURRENT_TIMESTAMP)"
+        )
+        connection.commit()
+
+
+def mark_job_seen(job_id: str) -> bool:
+    """Return True only for a job ID not already stored."""
+    with closing(sqlite3.connect(SEEN_DB)) as connection:
+        cursor = connection.execute(
+            "INSERT OR IGNORE INTO seen_jobs (job_id) VALUES (?)", (job_id,)
+        )
+        connection.commit()
+        return cursor.rowcount == 1
+
+
+def extract_job_id(link: str) -> str:
+    return link.rstrip("/").split("/")[-1]
+
+
+def fetch_and_process_jobs() -> None:
     logging.info("Vérification des nouvelles offres Upwork...")
-    
-    kill_chrome_processes()
-    time.sleep(2)
-
-    chrome_bin = get_chrome_executable()
-    if not chrome_bin:
-        logging.error("Exécutable Chrome introuvable.")
-        return
-
-    # Utilisation d'un dossier temporaire dynamique pour garantir une session vierge
-    user_data_dir = tempfile.mkdtemp(prefix="uc_session_")
-
-    options = uc.ChromeOptions()
-    options.add_argument("--start-maximized")
-    options.add_argument("--disable-popup-blocking")
-    options.add_argument("--no-first-run")
-    options.add_argument("--no-service-autorun")
-    options.add_argument("--password-store=basic")
+    options = webdriver.ChromeOptions()
+    options.add_argument("--headless=new")
+    options.add_argument("--window-size=1440,1200")
 
     driver = None
     try:
-        driver = uc.Chrome(
-            options=options,
-            browser_executable_path=chrome_bin,
-            user_data_dir=user_data_dir,
-            use_subprocess=True
-        )
-        
+        # Selenium Manager locates/installs the compatible driver. No global
+        # Chrome process is killed and no personal browser profile is reused.
+        driver = webdriver.Chrome(options=options)
         driver.get(SEARCH_URL)
         time.sleep(6)
 
-        if "Just a moment..." in driver.title or "Verify you are human" in driver.page_source:
-            logging.warning("Vérification Cloudflare détectée. Attente...")
-            time.sleep(12)
+        page_text = driver.page_source
+        if "Verify you are human" in page_text or "Just a moment..." in driver.title:
+            logging.warning(
+                "Page de vérification détectée. Arrêt sans tentative de contournement."
+            )
+            return
 
-        driver.execute_script("window.scrollTo(0, document.body.scrollHeight / 3);")
-        time.sleep(3)
-
-        html_content = driver.page_source
-        soup = BeautifulSoup(html_content, "html.parser")
-
+        soup = BeautifulSoup(page_text, "html.parser")
         job_cards = (
-            soup.select("[data-test='JobTile']") or 
-            soup.find_all("article") or 
-            soup.select("section.up-card-section") or 
-            soup.select("[data-test='job-tile-list'] > div")
+            soup.select("[data-test='JobTile']")
+            or soup.find_all("article")
+            or soup.select("section.up-card-section")
+            or soup.select("[data-test='job-tile-list'] > div")
         )
 
         if not job_cards:
-            logging.info("Aucune nouvelle offre détectée sur cette session.")
+            logging.info("Aucune carte d'offre détectée. La structure de la page a peut-être changé.")
             return
 
-        logging.info(f"{len(job_cards)} cartes d'offres détectées.")
-
+        logging.info("%s cartes d'offres détectées.", len(job_cards))
         for card in job_cards:
             title_elem = (
-                card.select_one("[data-test='job-tile-title-link']") or 
-                card.find("h2") or 
-                card.find("h3") or 
-                card.select_one("a.up-n-link")
+                card.select_one("[data-test='job-tile-title-link']")
+                or card.find("h2")
+                or card.find("h3")
+                or card.select_one("a.up-n-link")
             )
-            link_elem = card.find("a", href=True)
+            if not title_elem:
+                continue
+
+            link_elem = title_elem if title_elem.name == "a" else title_elem.find_parent("a", href=True)
+            if not link_elem or not link_elem.get("href"):
+                link_elem = card.find("a", href=True)
+            if not link_elem:
+                continue
+
+            link = urljoin(BASE_URL, link_elem["href"])
+            if "/jobs/" not in link and "/nx/search/jobs/details/" not in link:
+                continue
+
+            title = title_elem.get_text(" ", strip=True)
             summary_elem = (
-                card.select_one("[data-test='JobDescription']") or 
-                card.select_one("[data-test='job-description']") or 
-                card.find("p") or 
-                card
+                card.select_one("[data-test='JobDescription']")
+                or card.select_one("[data-test='job-description']")
+                or card.find("p")
+                or card
             )
+            summary = summary_elem.get_text(" ", strip=True)
+            job_id = extract_job_id(link)
 
-            if not title_elem or not link_elem:
+            if not job_id or not mark_job_seen(job_id):
+                continue
+            if not contains_target_keywords(f"{title} {summary}"):
                 continue
 
-            title = title_elem.get_text(strip=True)
-            relative_link = link_elem['href']
-            
-            if not ("/jobs/" in relative_link or "/nx/search/jobs/details/" in relative_link):
-                continue
+            logging.info("Offre candidate détectée : %s", title)
+            analysis = analyze_job(f"Titre : {title}\nDescription : {summary}")
 
-            link = f"https://www.upwork.com{relative_link}" if relative_link.startswith("/") else relative_link
-            summary = summary_elem.get_text(strip=True)
-
-            job_id = relative_link.split("_")[-1].replace("/", "") if "_" in relative_link else relative_link
-
-            if job_id in seen_job_ids:
-                continue
-
-            seen_job_ids.add(job_id)
-
-            combined_text = f"{title} {summary}"
-            if not contains_target_keywords(combined_text):
-                continue
-
-            logging.info(f"Offre qualifiée détectée : {title}")
-
-            full_context = f"Titre: {title}\nDescription: {summary}"
-
-            try:
-                analysis = analyze_job(full_context)
-            except Exception as e:
-                logging.error(f"Erreur d'analyse pour '{title}': {e}")
-                analysis = {"score": 8, "verdict": "GO", "primary_skill": "Python Scraping", "pros": ["Offre qualifiée"], "risks": [], "automation_edge": "Script Python", "action_plan": ["Consulter l'annonce"]}
-
-            score = analysis.get("score", 0)
-            
-            if score >= 4:
+            # Only a valid GO analysis above the configured threshold is sent.
+            # REVIEW/NO-GO and AI failures are deliberately not auto-qualified.
+            if analysis["verdict"] == "GO" and analysis["score"] >= 4:
                 try:
                     send_telegram_alert(
                         job_title=title,
                         budget="Voir annonce",
                         analysis=analysis,
-                        job_url=link
+                        job_url=link,
                     )
-                    logging.info(f"Alerte Telegram envoyée pour '{title}' (Score: {score}/10)")
-                except Exception as e:
-                    logging.error(f"Échec de l'envoi Telegram : {e}")
+                    logging.info("Alerte envoyée pour '%s' (%s/10).", title, analysis["score"])
+                except Exception:
+                    logging.exception("Échec de l'envoi Telegram pour '%s'.", title)
             else:
-                logging.info(f"Offre écartée (Score: {score}/10)")
+                logging.info(
+                    "Offre non transmise automatiquement : verdict=%s, score=%s.",
+                    analysis["verdict"],
+                    analysis["score"],
+                )
 
-    except Exception as e:
-        logging.error(f"Erreur durant l'exécution : {e}")
+    except WebDriverException:
+        logging.exception(
+            "Impossible de lancer ou piloter Chrome. Vérifier Chrome, Selenium et l'accès autorisé au site."
+        )
+    except Exception:
+        logging.exception("Erreur durant l'exécution du scraper.")
     finally:
-        if driver:
-            try:
-                driver.close()
-            except Exception:
-                pass
+        if driver is not None:
             try:
                 driver.quit()
             except Exception:
-                pass
-        kill_chrome_processes()
-        
-        # Nettoyage du dossier temporaire de session
-        try:
-            shutil.rmtree(user_data_dir, ignore_errors=True)
-        except Exception:
-            pass
+                logging.exception("Erreur lors de la fermeture du navigateur.")
 
-if __name__ == "__main__":
-    logging.info("🚀 Lancement du service de veille Upwork...")
-    
+
+def main() -> None:
+    initialize_seen_store()
+    logging.info("Démarrage de la veille. Arrêt avec Ctrl+C.")
     while True:
         try:
             fetch_and_process_jobs()
         except KeyboardInterrupt:
-            logging.info("Arrêt du script par l'utilisateur.")
+            logging.info("Arrêt demandé par l'utilisateur.")
             break
-        except Exception as e:
-            logging.critical(f"Erreur critique dans la boucle principale : {e}")
-            
-        time.sleep(300)
+        except Exception:
+            logging.exception("Erreur dans la boucle principale.")
+        time.sleep(CHECK_INTERVAL_SECONDS)
+
+
+if __name__ == "__main__":
+    main()
