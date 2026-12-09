@@ -41,19 +41,9 @@ cd upwork-automation
 python -m venv .venv
 ```
 
-Windows :
+Windows : `.venv\Scripts\Activate.ps1`
 
-```powershell
-.venv\Scripts\Activate.ps1
-```
-
-macOS / Linux :
-
-```bash
-source .venv/bin/activate
-```
-
-Puis :
+macOS / Linux : `source .venv/bin/activate`
 
 ```bash
 python -m pip install -r requirements.txt
@@ -74,8 +64,6 @@ Ne jamais publier le fichier `.env` ni un véritable token. Les variables sont f
 
 ## Configuration Ollama
 
-Démarrer Ollama, puis télécharger le modèle :
-
 ```bash
 ollama pull llama3.2:3b
 ```
@@ -89,6 +77,14 @@ python upwork_feed_scraper.py
 ```
 
 Le contrôle se répète toutes les cinq minutes. Arrêter avec `Ctrl+C`.
+
+## Tests
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+Les tests couvrent la validation du format d'analyse et le comportement de repli sans solliciter Ollama.
 
 ## Limites et précautions
 
@@ -108,6 +104,7 @@ upwork-automation/
 ├── Telegram_notifier.py
 ├── requirements.txt
 ├── .gitignore
+├── tests/
 └── README.md
 ```
 
